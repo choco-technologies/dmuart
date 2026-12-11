@@ -120,4 +120,24 @@ static inline uint32_t esp32p4_uart_line(uint32_t instance)
     return ESP32P4_UART0_LINE + instance;
 }
 
+/* ---- the RX by DMA: the UHCI0 (one: one UART at a time) between the UART and the AHB-GDMA (dmdma, its PERI_SEL 2) ---- */
+#define UART_IDLE_CONF              0x48U           /* UART_IDLE_CONF_SYNC_REG */
+#define UART_IDLE_CONF_RX_THRHD_M   0x3FFUL         /* the idle line (bit times) that is the end of what was received */
+
+#define UHCI0_BASE                  0x500DF000UL    /* DR_REG_UHCI_BASE */
+#define UHCI_CONF0                  (UHCI0_BASE + 0x00U)
+#define UHCI_CONF1                  (UHCI0_BASE + 0x14U)
+#define UHCI_ESCAPE_CONF            (UHCI0_BASE + 0x20U)
+#define UHCI_CONF0_TX_RST           BIT(0)
+#define UHCI_CONF0_RX_RST           BIT(1)
+#define UHCI_CONF0_UART_SEL_S       2U              /* 3 bits: the UART the UHCI serves */
+#define UHCI_CONF0_UART_IDLE_EOF_EN BIT(8)          /* an idle line of the UART ends the received data (an EOF to the GDMA) */
+#define UHCI_CONF0_CLK_EN           BIT(11)
+#define UHCI_GDMA_PERI_SEL          2U              /* SOC_GDMA_TRIG_PERIPH_UHCI0 of the AHB-GDMA */
+
+/* the clocks and the reset of the UHCI (HP_SYS_CLKRST) */
+#define HP_SYS_CLKRST_UHCI_SYS_CLK_EN   BIT(17)     /* in SOC_CLK_CTRL1 */
+#define HP_SYS_CLKRST_UHCI_APB_CLK_EN   BIT(6)      /* in SOC_CLK_CTRL2 */
+#define HP_SYS_CLKRST_RST_EN_UHCI       BIT(18)     /* in HP_RST_EN1 */
+
 #endif /* ESP32P4_UART_H */

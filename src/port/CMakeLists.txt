@@ -61,6 +61,12 @@ if(DMUART_MCU_SERIES STREQUAL "stm32f7")
         dmheap
     )
 endif()
+# esp32p4: RX by DMA through the UHCI0 - the lease API of dmdma (its port of the chip: the AHB-GDMA); the buffer from the heap "dma"
+if(DMUART_MCU_SERIES STREQUAL "esp32p4")
+    list(APPEND DMUART_PORT_MODULES
+        dmdma@>=0.4
+    )
+endif()
 dmod_link_modules(${DMOD_MODULE_NAME} ${DMUART_PORT_MODULES})
 
 target_include_directories(${DMOD_MODULE_NAME} BEFORE PRIVATE

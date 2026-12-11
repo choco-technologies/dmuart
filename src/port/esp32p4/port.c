@@ -3,6 +3,7 @@
 #include "dmod.h"
 #include "dm_sw_ring.h"
 #include "esp32p4_uart.h"
+#include "dmdma_lease.h"
 #include <errno.h>
 #include <string.h>
 
@@ -13,9 +14,16 @@
  *   source and divider and the resets of the UARTs are in HP_SYS_CLKRST on this chip, not in the UART.
  * - The pads are those the IO_MUX gives the UART (UART0: GPIO37 TX, GPIO38 RX - the console of the ROM and of the boards). Other pads
  *   (through the GPIO matrix: dmuart_port_set_pins()) are not supported yet: -ENOTSUP.
- * - The receiver is served by the interrupt of the UART: the FIFO (128 bytes) is moved into the ring of the driver when it holds 32
- *   bytes or when the line has been quiet for the time of ten bits. The interrupt goes through the interrupt matrix to a fixed line
- *   of the CLIC (esp32p4_uart.h), which dmod-boot dispatches to DMOD_IRQ_HANDLER(line).
+ * - The receiver of an instance with a ring is served by the DMA, as on the STM32F7: the UHCI0 takes the bytes of the UART and gives
+ *   them to the AHB-GDMA (dmdma, a stream leased with dmdma_lease_*), which writes them into a buffer of the heap "dma" (the uncached
+ *   internal RAM: what the GDMA writes the CPU reads). The UHCI ends a block when the line has been quiet for the time of ten bits (its
+ *   EOF ends the transfer: the flow controller of the peripheral of dmdma) or when the buffer is full; the block is moved into the ring
+ *   and the next one is started at once (meanwhile the bytes wait in the FIFO of the UART, 128 of them). There is one UHCI: the first
+ *   instance that gets a ring has it. dmuart_port_set_rx_dma(false) keeps an instance off it.
+ * - Without the DMA (no UHCI, no free stream, no heap "dma", forbidden) the receiver is served by the interrupt of the UART: the FIFO
+ *   (128 bytes) is moved into the ring of the driver when it holds 32 bytes or when the line has been quiet for the time of ten bits.
+ * - The interrupts go through the interrupt matrix to fixed lines of the CLIC (esp32p4_uart.h), which dmod-boot dispatches to
+ *   DMOD_IRQ_HANDLER(line); the GDMA's are dmdma's.
  * - 9-bit words, MSB-first order and the DMA are not in the chip's UART (-ENOTSUP / nothing to do).
  */
 
@@ -25,6 +33,8 @@
 #define WAIT_LOOPS_MAX          4000000U
 #define WAIT_SLEEPS_MAX         2000U
 #define RX_DRAIN_MAX            UART_FIFO_SIZE
+#define RX_DMA_BUFFER_SIZE      1024U   /* the block of the DMA: what arrives before the line is idle (more is the next block) */
+#define RX_DMA_HEAP_NAME        "dma"   /* dmod-boot's heap of the uncached internal RAM */
 
 typedef struct
 {
@@ -37,6 +47,21 @@ typedef struct
 } uart_state_t;
 
 static uart_state_t s_uart[ESP32P4_UART_COUNT];
+
+/* The RX by DMA of an instance */
+typedef struct
+{
+    dmdma_lease_t   lease;              /* the stream of the GDMA, NULL: none */
+    volatile bool   active;             /* the DMA receives (else the interrupt of the UART) */
+    uint8_t        *buffer;             /* RX_DMA_BUFFER_SIZE bytes of the heap "dma" */
+    bool            forbidden;          /* dmuart_port_set_rx_dma(false) */
+} rx_dma_t;
+
+static rx_dma_t s_rx_dma[ESP32P4_UART_COUNT];
+static int s_uhci_owner = -1;           /* the instance the UHCI0 serves, -1: none */
+
+static void rx_dma_stop(dmuart_instance_t instance);
+static bool rx_dma_start(dmuart_instance_t instance);
 
 /* ---- DMOD lifecycle ---- */
 
@@ -179,6 +204,8 @@ dmod_dmuart_port_api_declaration(1.0, int, _init, ( dmuart_instance_t instance )
     u->baudrate = 0U;
     u->trigger = dmuart_int_trigger_off;
     u->initialized = true;
+    if (u->ring != NULL && !s_rx_dma[instance].forbidden)
+        (void)rx_dma_start(instance);               /* (the ring was given before: no DMA, by interrupt) */
     return 0;
 }
 
@@ -187,11 +214,12 @@ dmod_dmuart_port_api_declaration(1.0, int, _deinit, ( dmuart_instance_t instance
     if (validate_instance(instance) != 0) return -1;
     uart_state_t *u = &s_uart[instance];
 
+    u->initialized = false;
+    rx_dma_stop(instance);
     cpu_line(instance, false);
     *ureg(instance, UART_INT_ENA) = 0U;
     *ureg(instance, UART_INT_CLR) = UART_INT_ALL;
     u->trigger = dmuart_int_trigger_off;
-    u->initialized = false;
     return 0;
 }
 
@@ -456,27 +484,32 @@ dmod_dmuart_port_api_declaration(1.0, dmuart_loopback_t, _get_loopback, ( dmuart
 
 /* ---- interrupts ---- */
 
-static uint32_t trigger_to_mask(dmuart_int_trigger_t trigger)
+/** The interrupts of the UART for a trigger; the received bytes are the DMA's when it serves the instance (the UHCI empties the FIFO) */
+static uint32_t trigger_to_mask(dmuart_instance_t instance, dmuart_int_trigger_t trigger)
 {
+    const bool dma = s_rx_dma[instance].active;
     uint32_t mask = 0U;
-    if (trigger & dmuart_int_trigger_rx_not_empty) mask |= UART_INT_RXFIFO_FULL | UART_INT_RXFIFO_TOUT;
+    if ((trigger & dmuart_int_trigger_rx_not_empty) && !dma) mask |= UART_INT_RXFIFO_FULL | UART_INT_RXFIFO_TOUT;
     if (trigger & dmuart_int_trigger_tx_empty)     mask |= UART_INT_TXFIFO_EMPTY;
     if (trigger & dmuart_int_trigger_tx_complete)  mask |= UART_INT_TX_DONE;
-    if (trigger & dmuart_int_trigger_idle)         mask |= UART_INT_RXFIFO_TOUT;
+    if ((trigger & dmuart_int_trigger_idle) && !dma) mask |= UART_INT_RXFIFO_TOUT;
     if (trigger & dmuart_int_trigger_error)        mask |= UART_INT_PARITY_ERR | UART_INT_FRM_ERR | UART_INT_RXFIFO_OVF;
     return mask;
+}
+
+static void apply_interrupt_trigger(dmuart_instance_t instance)
+{
+    uint32_t mask = trigger_to_mask(instance, s_uart[instance].trigger);
+    *ureg(instance, UART_INT_CLR) = UART_INT_ALL;
+    *ureg(instance, UART_INT_ENA) = mask;
+    cpu_line(instance, mask != 0U);
 }
 
 dmod_dmuart_port_api_declaration(1.0, int, _set_interrupt_trigger, ( dmuart_instance_t instance, dmuart_int_trigger_t trigger ))
 {
     if (validate_instance(instance) != 0) return -1;
-    uart_state_t *u = &s_uart[instance];
-
-    u->trigger = trigger;
-    uint32_t mask = trigger_to_mask(trigger);
-    *ureg(instance, UART_INT_CLR) = UART_INT_ALL;
-    *ureg(instance, UART_INT_ENA) = mask;
-    cpu_line(instance, mask != 0U);
+    s_uart[instance].trigger = trigger;
+    apply_interrupt_trigger(instance);
     return 0;
 }
 
@@ -507,17 +540,191 @@ dmod_dmuart_port_api_declaration(1.0, int, _remove_interrupt_handler, ( dmuart_i
     return 0;
 }
 
+/* ---- RX by DMA (the UHCI0 and a stream of the AHB-GDMA) ---- */
+
+/** The UHCI0 serves the instance: the bytes of its receiver go to the GDMA, an idle line is an EOF */
+static void uhci_attach(dmuart_instance_t instance)
+{
+    Dmod_EnterCritical();
+    *reg(HP_SYS_CLKRST_SOC_CLK_CTRL2) |= HP_SYS_CLKRST_UHCI_APB_CLK_EN;
+    *reg(HP_SYS_CLKRST_SOC_CLK_CTRL1) |= HP_SYS_CLKRST_UHCI_SYS_CLK_EN;
+    *reg(HP_SYS_CLKRST_HP_RST_EN1) |= HP_SYS_CLKRST_RST_EN_UHCI;
+    *reg(HP_SYS_CLKRST_HP_RST_EN1) &= ~HP_SYS_CLKRST_RST_EN_UHCI;
+    Dmod_ExitCritical();
+
+    *reg(UHCI_CONF0) = UHCI_CONF0_CLK_EN;
+    *reg(UHCI_CONF1) = 0U;
+    *reg(UHCI_ESCAPE_CONF) = 0U;                    /* no separator, no escapes: the bytes as they are (ESP-IDF: else it loses data) */
+    *reg(UHCI_CONF0) = UHCI_CONF0_CLK_EN | ((uint32_t)instance << UHCI_CONF0_UART_SEL_S) | UHCI_CONF0_UART_IDLE_EOF_EN
+                     | UHCI_CONF0_TX_RST | UHCI_CONF0_RX_RST;
+    *reg(UHCI_CONF0) &= ~(UHCI_CONF0_TX_RST | UHCI_CONF0_RX_RST);
+
+    /* the idle line that ends a block: the same time as the RX timeout of the interrupt path */
+    *ureg(instance, UART_IDLE_CONF) = (*ureg(instance, UART_IDLE_CONF) & ~UART_IDLE_CONF_RX_THRHD_M) | RX_TIMEOUT_BITS;
+    update_registers(instance);
+}
+
+static void uhci_detach(void)
+{
+    *reg(UHCI_CONF0) = 0U;
+    Dmod_EnterCritical();
+    *reg(HP_SYS_CLKRST_SOC_CLK_CTRL1) &= ~HP_SYS_CLKRST_UHCI_SYS_CLK_EN;
+    *reg(HP_SYS_CLKRST_SOC_CLK_CTRL2) &= ~HP_SYS_CLKRST_UHCI_APB_CLK_EN;
+    Dmod_ExitCritical();
+}
+
+/** Starts the transfer of the next block (no allocation: an interrupt does it) */
+static int rx_dma_arm(dmuart_instance_t instance)
+{
+    rx_dma_t *d = &s_rx_dma[instance];
+    const dmdma_transfer_config_t cfg = {
+        .direction             = dmdma_direction_peripheral_to_memory,
+        .request               = UHCI_GDMA_PERI_SEL,
+        .source_address        = (const void *)(uintptr_t)(esp32p4_uart_base(instance) + UART_FIFO),   /* (where the bytes come from) */
+        .destination_address   = d->buffer,
+        .source_width          = dmdma_data_width_byte,
+        .destination_width     = dmdma_data_width_byte,
+        .source_increment      = false,
+        .destination_increment = true,
+        .circular              = false,
+        .priority              = dmdma_priority_high,
+        .element_count         = RX_DMA_BUFFER_SIZE,
+        .timeout_ms            = 0U,
+    };
+    const dmdma_stream_options_t options = {
+        .flow_controller   = dmdma_flow_controller_peripheral,     /* the EOF of the UHCI (an idle line) ends the block */
+        .fifo_threshold    = dmdma_fifo_direct,
+        .source_burst      = dmdma_burst_single,
+        .destination_burst = dmdma_burst_single,
+    };
+    return dmdma_lease_start_ex(d->lease, &cfg, &options);
+}
+
+/** A block has ended (an idle line, a full buffer) or failed: into the ring, the next one started, the driver told */
+static void rx_dma_callback(dmdma_lease_t lease, dmdma_event_t event, void *user_ptr)
+{
+    const dmuart_instance_t instance = (dmuart_instance_t)(uintptr_t)user_ptr;
+    uart_state_t *u = &s_uart[instance];
+    rx_dma_t *d = &s_rx_dma[instance];
+
+    if ((event & dmdma_event_aborted) != 0)
+        return;                                     /* (rx_dma_stop()) */
+
+    size_t remaining = dmdma_lease_get_remaining(lease);
+    uint32_t n = remaining < RX_DMA_BUFFER_SIZE ? (uint32_t)(RX_DMA_BUFFER_SIZE - remaining) : 0U;
+    uint8_t last = n != 0U ? d->buffer[n - 1U] : 0U;
+    if (n != 0U && u->ring != NULL)
+        dm_sw_ring_write(u->ring, d->buffer, (dm_sw_ring_capacity_t)n);
+
+    dmuart_int_trigger_t trigger = dmuart_int_trigger_off;
+    if (rx_dma_arm(instance) != 0)
+    {
+        /* the stream cannot go on: the interrupt of the UART takes the bytes from now on; the lease and the UHCI are given back by
+           rx_dma_stop() (the thread of the driver: the ring removed, the instance closed) */
+        d->active = false;
+        *reg(UHCI_CONF0) &= ~UHCI_CONF0_UART_IDLE_EOF_EN;
+        *reg(UHCI_CONF0) |= (7UL << UHCI_CONF0_UART_SEL_S);         /* 7, the value after the reset: no UART (the FIFO stays the UART's) */
+        apply_interrupt_trigger(instance);
+    }
+    if (n != 0U && (u->trigger & dmuart_int_trigger_rx_not_empty))
+        trigger = (dmuart_int_trigger_t)(trigger | dmuart_int_trigger_rx_not_empty);
+    if (n != 0U && (u->trigger & dmuart_int_trigger_idle) && (event & dmdma_event_complete) && remaining != 0U)
+        trigger = (dmuart_int_trigger_t)(trigger | dmuart_int_trigger_idle);
+    if ((event & dmdma_event_error) != 0 && (u->trigger & dmuart_int_trigger_error))
+        trigger = (dmuart_int_trigger_t)(trigger | dmuart_int_trigger_error);
+
+    dmuart_port_interrupt_handler_t handler = u->handler;
+    if (handler != NULL && trigger != dmuart_int_trigger_off)
+        handler(u->user_ptr, instance, trigger, last);
+}
+
+static void rx_dma_stop(dmuart_instance_t instance)
+{
+    rx_dma_t *d = &s_rx_dma[instance];
+    d->active = false;
+    if (d->lease != NULL)
+    {
+        dmdma_lease_t lease = d->lease;
+        d->lease = NULL;
+        dmdma_lease_set_callback(lease, NULL, NULL);
+        dmdma_lease_abort(lease);
+        dmdma_lease_release(lease);
+    }
+    if (s_uhci_owner == (int)instance)
+    {
+        uhci_detach();
+        s_uhci_owner = -1;
+    }
+    if (d->buffer != NULL)
+    {
+        Dmod_Free(d->buffer);
+        d->buffer = NULL;
+    }
+    if (s_uart[instance].initialized)
+        apply_interrupt_trigger(instance);
+}
+
+/** Received by DMA from now on: false - the instance receives by the interrupt (the reason is logged) */
+static bool rx_dma_start(dmuart_instance_t instance)
+{
+    rx_dma_t *d = &s_rx_dma[instance];
+    if (d->active)
+        return true;
+    if (d->lease != NULL)
+        rx_dma_stop(instance);                      /* (what a failed block left: given back, started again) */
+    if (s_uhci_owner >= 0)
+    {
+        DMOD_LOG_INFO("dmuart_port: UART%u - the UHCI serves UART%d: receiving by interrupt\n", (unsigned)instance, s_uhci_owner);
+        return false;
+    }
+    for (dmdma_stream_t stream = 0; d->lease == NULL && stream < 3U; stream++)
+        d->lease = dmdma_lease_acquire(0, stream);
+    if (d->lease == NULL)
+    {
+        DMOD_LOG_WARN("dmuart_port: UART%u - no free stream of the GDMA: receiving by interrupt\n", (unsigned)instance);
+        return false;
+    }
+    d->buffer = Dmod_MallocTagged(RX_DMA_HEAP_NAME, RX_DMA_BUFFER_SIZE);
+    if (d->buffer == NULL)
+    {
+        dmdma_lease_release(d->lease);
+        d->lease = NULL;
+        DMOD_LOG_WARN("dmuart_port: UART%u - no memory of the heap \"dma\" for the DMA buffer: receiving by interrupt\n", (unsigned)instance);
+        return false;
+    }
+
+    s_uhci_owner = (int)instance;
+    uhci_attach(instance);
+    dmdma_lease_set_callback(d->lease, rx_dma_callback, (void *)(uintptr_t)instance);
+    if (rx_dma_arm(instance) != 0)
+    {
+        DMOD_LOG_WARN("dmuart_port: UART%u - the DMA transfer did not start: receiving by interrupt\n", (unsigned)instance);
+        rx_dma_stop(instance);
+        return false;
+    }
+    d->active = true;
+    apply_interrupt_trigger(instance);              /* the FIFO is the UHCI's now */
+    return true;
+}
+
 dmod_dmuart_port_api_declaration(1.0, int, _set_rx_ring, ( dmuart_instance_t instance, dm_sw_ring_t ring ))
 {
     if (validate_instance(instance) != 0) return -1;
+    if (ring == NULL)
+        rx_dma_stop(instance);
     s_uart[instance].ring = ring;
+    if (ring != NULL && s_uart[instance].initialized && !s_rx_dma[instance].forbidden)
+        (void)rx_dma_start(instance);               /* (no DMA: by interrupt) */
     return 0;
 }
 
 dmod_dmuart_port_api_declaration(1.0, int, _set_rx_dma, ( dmuart_instance_t instance, bool enabled ))
 {
-    (void)enabled;      /* the receiver of this UART has a FIFO and an interrupt, no DMA is used */
-    return validate_instance(instance);
+    if (validate_instance(instance) != 0) return -1;
+    s_rx_dma[instance].forbidden = !enabled;
+    if (!enabled)
+        rx_dma_stop(instance);
+    return 0;
 }
 
 /* ---- the interrupt handlers (one line of the CLIC per UART, see esp32p4_uart.h) ---- */
