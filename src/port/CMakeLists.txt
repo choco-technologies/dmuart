@@ -48,8 +48,8 @@ dmod_add_library(${DMOD_MODULE_NAME} ${DMOD_MODULE_VERSION}
 set(DMUART_PORT_MODULES
     dm_sw_ring
 )
-# the STM32 ports take the clocks from dmclk and use dmosi; the ESP32-S3 one counts from the XTAL
-if(NOT DMUART_MCU_SERIES STREQUAL "esp32s3")
+# the STM32 ports take the clocks from dmclk and use dmosi; the ESP32 ones (esp32s3, esp32p4) count from the XTAL
+if(NOT DMUART_MCU_SERIES MATCHES "^esp32")
     list(APPEND DMUART_PORT_MODULES
         dmclk_port
         dmosi
