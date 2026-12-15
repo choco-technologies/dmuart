@@ -48,8 +48,8 @@ dmod_add_library(${DMOD_MODULE_NAME} ${DMOD_MODULE_VERSION}
 set(DMUART_PORT_MODULES
     dm_sw_ring
 )
-# the STM32 ports take the clocks from dmclk and use dmosi; the ESP32-S3 one counts from the XTAL
-if(NOT DMUART_MCU_SERIES STREQUAL "esp32s3")
+# the STM32 ports take the clocks from dmclk and use dmosi; the ESP32 ones (esp32s3, esp32p4) count from the XTAL
+if(NOT DMUART_MCU_SERIES MATCHES "^esp32")
     list(APPEND DMUART_PORT_MODULES
         dmclk_port
         dmosi
@@ -59,6 +59,12 @@ if(DMUART_MCU_SERIES STREQUAL "stm32f7")
     list(APPEND DMUART_PORT_MODULES
         dmdma@>=0.4
         dmheap
+    )
+endif()
+# esp32p4: RX by DMA through the UHCI0 - the lease API of dmdma (its port of the chip: the AHB-GDMA); the buffer from the heap "dma"
+if(DMUART_MCU_SERIES STREQUAL "esp32p4")
+    list(APPEND DMUART_PORT_MODULES
+        dmdma@>=0.4
     )
 endif()
 dmod_link_modules(${DMOD_MODULE_NAME} ${DMUART_PORT_MODULES})
